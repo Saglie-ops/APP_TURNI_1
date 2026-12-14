@@ -1,5 +1,5 @@
-const express = require('express');
-const { createClient } = require('@supabase/supabase-js');
+import express from 'express';
+import { createClient } from '@supabase/supabase-js';
 
 const app = express();
 app.use(express.json());
@@ -78,8 +78,7 @@ app.post('/webhook/whatsapp', async (req, res) => {
       const text = msg.text?.body;
       if (!text) continue;
 
-      // Evita loop infiniti ignorando i messaggi inviati dal bot via API,
-      // ma elabora regolarmente i messaggi scritti dal tuo telefono (source: mobile/web)
+      // Ignora i messaggi inviati automaticamente dal bot via API
       if (msg.source === 'api' || text.includes('📅 Turni aggiornati:')) continue;
 
       // Elabora solo messaggi provenienti da gruppi WhatsApp (@g.us)
