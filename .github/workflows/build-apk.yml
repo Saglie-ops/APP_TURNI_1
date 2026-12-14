@@ -29,7 +29,9 @@ jobs:
 
       - name: Installa dipendenze e genera progetto Android Capacitor
         run: |
-          npm install
+          CAP_VER=$(node -p "(require('./package.json').dependencies?.['@capacitor/core'] || require('./package.json').devDependencies?.['@capacitor/core'] || 'latest')")
+          npm install --legacy-peer-deps --no-audit --no-fund
+          npm install "@capacitor/android@${CAP_VER}" --legacy-peer-deps --no-audit --no-fund
           npx cap add android
           npx cap sync android
 
@@ -40,6 +42,10 @@ jobs:
           ./gradlew assembleDebug
 
       - name: Carica APK scaricabile
+        uses: actions/upload-artifact@v4
+        with:
+          name: turni-team-android-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
         uses: actions/upload-artifact@v4
         with:
           name: turni-team-android-apk
