@@ -1,296 +1,143 @@
-import express from "express";
-import path from "path";
-import { fileURLToPath } from "url";
-import dotenv from "dotenv";
-import { createClient } from "@supabase/supabase-js";
-import { GoogleGenAI, Type } from "@google/genai";
-
-dotenv.config();
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+const express = require('express');
+const { createClient } = require('@supabase/supabase-js');
 
 const app = express();
 app.use(express.json());
-app.use(express.static(path.join(__dirname, "public")));
 
 const supabase = createClient(
   process.env.SUPABASE_URL,
   process.env.SUPABASE_SERVICE_ROLE_KEY
 );
-const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 
-async function sendGroupWhatsAppMessage(groupId, text, replyToMsgId = null) {
-  const payload = {
-    messaging_product: "whatsapp",
-    recipient_type: "group",
-    to: groupId,
-    type: "text",
-    text: { body: text },
-    ...(replyToMsgId ? { context: { message_id: replyToMsgId } } : {})
-  };
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
+const WHAPI_TOKEN = process.env.WHAPI_TOKEN;
+const ALLOWED_GROUP_ID = process.env.WHATSAPP_GROUP_ID || '';
+const APP_URL = process.env.APP_URL || 'https://turni-team.vercel.app';
 
-  const res = await fetch(
-    `https://graph.facebook.com/v26.0/${process.env.WHATSAPP_PHONE_NUMBER_ID}/messages`,
+// Endpoint di verifica stato server
+app.get('/', (req, res) => {
+  res.status(200).send('Server Turni AI attivo');
+});
+
+async function sendWhatsAppGroupMessage(chatId, text) {
+  if (!WHAPI_TOKEN || WHAPI_TOKEN === 'in_attesa') return;
+  await fetch('https://gate.whapi.cloud/messages/text', {
+    method: 'POST',
+    headers: {
+      'Authorization': `Bearer ${WHAPI_TOKEN}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({ to: chatId, body: text })
+  });
+}
+
+async function analyzeMessageWithGemini(messageText, senderName, employees, shifts) {
+  const today = new Date().toISOString().split('T')[0];
+  const prompt = `Sei l'assistente automatico dei turni di un team di 30 persone. Oggi è ${today}.
+Dipendenti registrati: ${JSON.stringify(employees)}
+Turni programmati: ${JSON.stringify(shifts)}
+
+Messaggio nel gruppo inviato da "${senderName}": "${messageText}"
+
+Analizza se il messaggio riguarda un cambio turno, una sostituzione o uno scambio reciproco di turni.
+Rispondi SOLO con un oggetto JSON valido (senza markdown) con questa struttura:
+{
+  "is_shift_swap": true oppure false,
+  "updates": [
     {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${process.env.WHATSAPP_TOKEN}`,
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify(payload)
+      "shift_id": "id esatto del turno da aggiornare",
+      "new_employee_id": "id esatto del dipendente che subentra"
+    }
+  ],
+  "reply": "breve conferma in italiano dei turni aggiornati se i dati sono completi, oppure domanda di chiarimento se mancano data o sostituto, oppure stringa vuota se is_shift_swap è false"
+}`;
+
+  const response = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${GEMINI_API_KEY}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: prompt }] }],
+        generationConfig: { responseMimeType: 'application/json' }
+      })
     }
   );
 
-  if (!res.ok) {
-    const err = await res.text();
-    console.error("Errore invio WhatsApp:", err);
-  }
+  const data = await response.json();
+  const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '{"is_shift_swap":false,"updates":[]}';
+  return JSON.parse(rawText);
 }
 
-const shiftIntentSchema = {
-  type: Type.OBJECT,
-  properties: {
-    intent: {
-      type: Type.STRING,
-      enum: ["PROPOSE_SWAP", "ACCEPT_SWAP", "CANCEL_SWAP", "IGNORE"],
-      description:
-        "PROPOSE_SWAP se l'utente chiede di cedere/cambiare un proprio turno. ACCEPT_SWAP se accetta di coprire una richiesta aperta. CANCEL_SWAP se annulla la propria richiesta. IGNORE per normali messaggi di chat."
-    },
-    shift_id: {
-      type: Type.STRING,
-      description:
-        "L'UUID esatto del turno coinvolto preso dalla lista dei turni forniti (vuoto se IGNORE)."
-    },
-    swap_request_id: {
-      type: Type.STRING,
-      description:
-        "L'UUID della richiesta PENDING se l'intento è ACCEPT_SWAP o CANCEL_SWAP (vuoto se PROPOSE_SWAP o IGNORE)."
-    },
-    confidence: {
-      type: Type.NUMBER,
-      description: "Livello di sicurezza da 0.0 a 1.0"
-    },
-    reasoning: {
-      type: Type.STRING,
-      description: "Breve spiegazione logica della decisione"
-    }
-  },
-  required: ["intent", "shift_id", "swap_request_id", "confidence", "reasoning"]
-};
-
-async function analyzeChatMessage({ currentMessage, recentMessages, upcomingShifts, pendingSwaps }) {
-  const today = new Date().toISOString().split("T")[0];
-
-  const prompt = `
-Sei l'assistente automatico dei turni di lavoro. Oggi è ${today}.
-Analizza l'ULTIMO MESSAGGIO inviato nel gruppo WhatsApp tenendo conto della cronologia recente, dei turni programmati e delle richieste di cambio già aperte.
-
-REGOLE:
-1. Se l'utente chiede chi può coprirlo o chiede un cambio per un giorno/fascia precisa, trova il SUO turno corrispondente in "upcomingShifts", imposta intent = "PROPOSE_SWAP" e inserisci il "shift_id".
-2. Se l'utente si offre di coprire un collega (es. "lo faccio io", "ci sono io", "ok te lo prendo", oppure risponde citando un messaggio di richiesta), abbina la richiesta in "pendingSwaps", imposta intent = "ACCEPT_SWAP", inserisci "swap_request_id" e il relativo "shift_id". Non permettere mai a un utente di accettare una propria richiesta.
-3. Se il messaggio non riguarda turni o è ambiguo (manca la data e non ci sono richieste aperte), imposta intent = "IGNORE".
-
-ULTIMO MESSAGGIO DA ANALIZZARE:
-${JSON.stringify(currentMessage)}
-
-CRONOLOGIA RECENTE GRUPPO:
-${JSON.stringify(recentMessages)}
-
-RICHIESTE DI CAMBIO APERTE (PENDING):
-${JSON.stringify(pendingSwaps)}
-
-TURNI PROGRAMMATI PROSSIMI 14 GIORNI:
-${JSON.stringify(upcomingShifts)}
-`;
-
-  const response = await ai.models.generateContent({
-    model: process.env.GEMINI_MODEL || "gemini-3.8-flash",
-    contents: prompt,
-    config: {
-      responseMimeType: "application/json",
-      responseSchema: shiftIntentSchema,
-      temperature: 0.1
-    }
-  });
-
-  return JSON.parse(response.text);
-}
-
-async function processGroupMessage({ groupId, msgId, quotedMsgId, senderPhone, text }) {
-  const { data: sender } = await supabase
-    .from("employees")
-    .select("*")
-    .eq("whatsapp_phone", senderPhone)
-    .single();
-
-  if (!sender) return;
-
-  await supabase.from("group_messages").insert({
-    group_id: groupId,
-    whatsapp_msg_id: msgId,
-    quoted_msg_id: quotedMsgId,
-    sender_phone: senderPhone,
-    sender_name: sender.full_name,
-    body: text
-  });
-
-  const [{ data: recentMessages }, { data: pendingSwaps }, { data: upcomingShifts }] =
-    await Promise.all([
-      supabase
-        .from("group_messages")
-        .select("whatsapp_msg_id, quoted_msg_id, sender_name, sender_phone, body, created_at")
-        .eq("group_id", groupId)
-        .order("created_at", { ascending: false })
-        .limit(12),
-      supabase
-        .from("swap_requests")
-        .select(`
-          id, shift_id, whatsapp_request_msg_id, status,
-          requester:employees!requester_id(id, full_name, whatsapp_phone),
-          shift:shifts(id, shift_date, slot_name)
-        `)
-        .eq("group_id", groupId)
-        .eq("status", "PENDING"),
-      supabase
-        .from("shifts")
-        .select("id, shift_date, slot_name, employee:employees(id, full_name, whatsapp_phone)")
-        .gte("shift_date", new Date().toISOString().split("T")[0])
-        .order("shift_date", { ascending: true })
-        .limit(60)
-    ]);
-
-  const decision = await analyzeChatMessage({
-    currentMessage: {
-      msgId,
-      quotedMsgId,
-      senderId: sender.id,
-      senderName: sender.full_name,
-      senderPhone,
-      text
-    },
-    recentMessages: (recentMessages || []).reverse(),
-    upcomingShifts: upcomingShifts || [],
-    pendingSwaps: pendingSwaps || []
-  });
-
-  if (decision.intent === "IGNORE" || decision.confidence < 0.75) return;
-
-  if (decision.intent === "PROPOSE_SWAP" && decision.shift_id) {
-    const targetShift = upcomingShifts?.find((s) => s.id === decision.shift_id);
-    if (!targetShift || targetShift.employee.id !== sender.id) return;
-
-    const alreadyOpen = pendingSwaps?.some((p) => p.shift_id === targetShift.id);
-    if (alreadyOpen) return;
-
-    await supabase.from("swap_requests").insert({
-      group_id: groupId,
-      shift_id: targetShift.id,
-      requester_id: sender.id,
-      whatsapp_request_msg_id: msgId,
-      status: "PENDING"
-    });
-
-    await sendGroupWhatsAppMessage(
-      groupId,
-      `📋 *Richiesta cambio turno registrata*\n• Chi: ${sender.full_name}\n• Turno: ${targetShift.shift_date} (${targetShift.slot_name})\n\nRispondi a questo messaggio con *"Lo prendo io"* per confermare il cambio.`,
-      msgId
-    );
-  }
-
-  if (decision.intent === "ACCEPT_SWAP" && decision.swap_request_id) {
-    const swap = pendingSwaps?.find((p) => p.id === decision.swap_request_id);
-    if (!swap || swap.requester.id === sender.id) return;
-
-    const hasConflict = upcomingShifts?.some(
-      (s) =>
-        s.employee.id === sender.id &&
-        s.shift_date === swap.shift.shift_date &&
-        s.slot_name === swap.shift.slot_name
-    );
-
-    if (hasConflict) {
-      await sendGroupWhatsAppMessage(
-        groupId,
-        `⚠️ ${sender.full_name}, non puoi coprire questo turno perché risulti già in servizio il ${swap.shift.shift_date} (${swap.shift.slot_name}).`,
-        msgId
-      );
-      return;
-    }
-
-    const { error: shiftErr } = await supabase
-      .from("shifts")
-      .update({ employee_id: sender.id, updated_at: new Date().toISOString() })
-      .eq("id", swap.shift.id)
-      .eq("employee_id", swap.requester.id);
-
-    if (shiftErr) return;
-
-    await supabase
-      .from("swap_requests")
-      .update({
-        accepter_id: sender.id,
-        status: "APPROVED",
-        resolved_at: new Date().toISOString()
-      })
-      .eq("id", swap.id);
-
-    await sendGroupWhatsAppMessage(
-      groupId,
-      `✅ *Cambio turno confermato e aggiornato nell'app!*\n• Data: ${swap.shift.shift_date} (${swap.shift.slot_name})\n• Esce: ${swap.requester.full_name}\n• Entra: ${sender.full_name}`,
-      msgId
-    );
-  }
-
-  if (decision.intent === "CANCEL_SWAP" && decision.swap_request_id) {
-    const swap = pendingSwaps?.find((p) => p.id === decision.swap_request_id);
-    if (!swap || swap.requester.id !== sender.id) return;
-
-    await supabase
-      .from("swap_requests")
-      .update({ status: "CANCELLED", resolved_at: new Date().toISOString() })
-      .eq("id", swap.id);
-
-    await sendGroupWhatsAppMessage(
-      groupId,
-      `❌ Richiesta di cambio per il ${swap.shift.shift_date} (${swap.shift.slot_name}) annullata da ${sender.full_name}.`,
-      msgId
-    );
-  }
-}
-
-app.get("/webhook/whatsapp", (req, res) => {
-  const mode = req.query["hub.mode"];
-  const token = req.query["hub.verify_token"];
-  const challenge = req.query["hub.challenge"];
-
-  if (mode === "subscribe" && token === process.env.WHATSAPP_VERIFY_TOKEN) {
-    return res.status(200).send(challenge);
-  }
-  return res.sendStatus(403);
-});
-
-app.post("/webhook/whatsapp", async (req, res) => {
+app.post('/webhook/whatsapp', async (req, res) => {
   res.sendStatus(200);
 
   try {
-    const value = req.body?.entry?.[0]?.changes?.[0]?.value;
-    const message = value?.messages?.[0];
+    const messages = req.body?.messages || [];
+    for (const msg of messages) {
+      const text = msg.text?.body;
+      if (!text) continue;
 
-    if (!message || message.type !== "text" || !message.group_id) return;
+      // Evita loop infiniti ignorando i messaggi inviati dal bot via API,
+      // ma elabora regolarmente i messaggi scritti dal tuo telefono (source: mobile/web)
+      if (msg.source === 'api' || text.includes('📅 Turni aggiornati:')) continue;
 
-    await processGroupMessage({
-      groupId: message.group_id,
-      msgId: message.id,
-      quotedMsgId: message.context?.id || null,
-      senderPhone: message.from,
-      text: message.text.body
-    });
-  } catch (error) {
-    console.error("Errore elaborazione webhook:", error);
+      // Elabora solo messaggi provenienti da gruppi WhatsApp (@g.us)
+      if (!msg.chat_id || !msg.chat_id.endsWith('@g.us')) continue;
+
+      console.log(`Messaggio dal gruppo ${msg.chat_id} | Da: ${msg.from_name || 'Tu'} | Testo: ${text}`);
+
+      // Se hai impostato WHATSAPP_GROUP_ID, ignora qualsiasi altro gruppo
+      if (ALLOWED_GROUP_ID && msg.chat_id !== ALLOWED_GROUP_ID) continue;
+
+      const senderName = msg.from_name || (msg.from_me ? 'Amministratore' : msg.from || 'Collega');
+
+      await supabase.from('group_messages').insert({
+        sender_name: senderName,
+        sender_phone: msg.from || '',
+        message_text: text
+      });
+
+      const { data: employees } = await supabase.from('employees').select('*');
+      const { data: shifts } = await supabase.from('shifts').select('*');
+
+      const decision = await analyzeMessageWithGemini(
+        text,
+        senderName,
+        employees || [],
+        shifts || []
+      );
+
+      if (!decision.is_shift_swap) continue;
+
+      if (Array.isArray(decision.updates) && decision.updates.length > 0) {
+        for (const item of decision.updates) {
+          if (item.shift_id && item.new_employee_id) {
+            await supabase
+              .from('shifts')
+              .update({ employee_id: item.new_employee_id })
+              .eq('id', item.shift_id);
+
+            await supabase.from('swap_requests').insert({
+              shift_id: item.shift_id,
+              status: 'approved',
+              raw_message: text
+            });
+          }
+        }
+      }
+
+      if (decision.reply) {
+        await sendWhatsAppGroupMessage(
+          msg.chat_id,
+          `${decision.reply}\n📅 Turni aggiornati: ${APP_URL}`
+        );
+      }
+    }
+  } catch (err) {
+    console.error('Errore elaborazione webhook:', err);
   }
 });
 
-app.listen(process.env.PORT || 3000, () => {
-  console.log("Server Turni WhatsApp attivo sulla porta", process.env.PORT || 3000);
-});
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => console.log(`Server in ascolto sulla porta ${PORT}`));
