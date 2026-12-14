@@ -1,0 +1,8 @@
+{
+  "appId": "com.team.turni",
+  "appName": "Turni Team",
+  "webDir": "public",
+  "server": {
+    "androidScheme": "https"
+  }
+}
